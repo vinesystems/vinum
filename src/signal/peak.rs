@@ -70,36 +70,49 @@ pub fn z_score_peaks<T: Float>(
     }
 
     let mut filtered = y.to_vec();
-    let (mut avg, mut std_dev) = mean_and_std(&filtered[..lag]);
-
     for i in lag..n {
-        let diff = y[i] - avg;
-        if diff.abs() > threshold * std_dev {
-            signals[i] = if diff > T::zero() { 1 } else { -1 };
+        signals[i] = peak_direction(&filtered[i - lag..i], y[i], threshold);
+        if signals[i] != 0 {
             filtered[i] = influence * y[i] + (T::one() - influence) * filtered[i - 1];
-        } else {
-            signals[i] = 0;
-            filtered[i] = y[i];
         }
-
-        let window = &filtered[i + 1 - lag..=i];
-        (avg, std_dev) = mean_and_std(window);
     }
 
     Ok(signals)
 }
 
-fn mean_and_std<T: Float>(window: &[T]) -> (T, T) {
+fn peak_direction<T: Float>(window: &[T], sample: T, threshold: T) -> i8 {
+    let zero = T::zero();
+    let scale = window.iter().fold(zero, |max, x| max.max(x.abs()));
+    let (diff, limit) = if scale == zero {
+        (sample, zero)
+    } else {
+        let (mean, std_dev) = scaled_mean_and_std(window, scale);
+        if threshold == zero || std_dev == zero {
+            (sample - mean * scale, zero)
+        } else {
+            (sample / scale - mean, threshold * std_dev)
+        }
+    };
+
+    if diff > limit {
+        1
+    } else if diff < -limit {
+        -1
+    } else {
+        0
+    }
+}
+
+fn scaled_mean_and_std<T: Float>(window: &[T], scale: T) -> (T, T) {
     let count = T::from(window.len()).expect("window length fits in Float");
-    let mean = window.iter().copied().fold(T::zero(), |acc, x| acc + x) / count;
-    let variance = window
-        .iter()
-        .copied()
-        .fold(T::zero(), |acc, x| {
-            let d = x - mean;
-            acc + d * d
-        })
-        / count;
+    // Keep both moment calculations in units of the largest window magnitude.
+    // This avoids summing large samples and squaring tiny or huge deviations.
+    let scaled = || window.iter().map(|&x| x / scale);
+    let mean = scaled().fold(T::zero(), |acc, x| acc + x) / count;
+    let variance = scaled().fold(T::zero(), |acc, x| {
+        let d = x - mean;
+        acc + d * d
+    }) / count;
     (mean, variance.sqrt())
 }
 
@@ -136,6 +149,25 @@ mod tests {
         let y = [10.0, 10.0, 10.0, 10.0, 10.0, 2.0, 10.0];
         let signals = z_score_peaks(&y, 5, 3.0, 0.0).unwrap();
         assert_eq!(signals, vec![0, 0, 0, 0, 0, -1, 0]);
+    }
+
+    #[test]
+    fn peak_flags_are_stable_at_extreme_scales() {
+        for scale in [1.0_f32, 1e20, 1e-30] {
+            for (sample, expected) in [(scale, 0), (4.0 * scale, 1), (-4.0 * scale, -1)] {
+                let y = [-scale, scale, sample];
+                assert_eq!(z_score_peaks(&y, 2, 3.0, 0.0).unwrap(), [0, 0, expected]);
+            }
+        }
+        for scale in [1.0_f64, 1e200, 1e-200] {
+            for (sample, expected) in [(scale, 0), (4.0 * scale, 1), (-4.0 * scale, -1)] {
+                let y = [-scale, scale, sample];
+                assert_eq!(z_score_peaks(&y, 2, 3.0, 0.0).unwrap(), [0, 0, expected]);
+            }
+        }
+
+        let y = [f64::MAX, f64::MAX, f64::MAX, 0.0];
+        assert_eq!(z_score_peaks(&y, 2, 3.0, 0.0).unwrap(), [0, 0, 0, -1]);
     }
 
     #[test]
